@@ -1,0 +1,7 @@
+# Python
+__pycache__/
+*.pyc
+
+# Artefactos de empaquetado (el .deb se publica en GitHub Releases)
+build/
+dist/
