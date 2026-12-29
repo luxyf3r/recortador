@@ -1,4 +1,4 @@
-"""Timeline widget: thumbnail strip, draggable in/out handles and playhead."""
+"""Timeline widget: thumbnail strip, draggable in/out handles, removed parts and playhead."""
 import math
 
 import gi
@@ -28,6 +28,7 @@ class Timeline(Gtk.DrawingArea):
         self.on_seek, self.on_range = on_seek, on_range
         self.duration = 0.0
         self.start = self.end = self.pos = 0.0
+        self.cuts = []  # removed (start, end) parts, in the order they were made
         self.thumbs = []
         self.fps = 30.0
         self.drag = None
@@ -42,6 +43,7 @@ class Timeline(Gtk.DrawingArea):
     def reset(self, duration, n_thumbs):
         self.duration = duration
         self.start, self.end, self.pos = 0.0, duration, 0.0
+        self.cuts = []
         self.thumbs = [None] * n_thumbs
         self.queue_draw()
 
@@ -49,6 +51,25 @@ class Timeline(Gtk.DrawingArea):
         if 0 <= i < len(self.thumbs):
             self.thumbs[i] = pixbuf
             self.queue_draw()
+
+    def merged_cuts(self):
+        out = []
+        for a, b in sorted(self.cuts):
+            if out and a <= out[-1][1]:
+                out[-1] = (out[-1][0], max(b, out[-1][1]))
+            else:
+                out.append((a, b))
+        return out
+
+    def segments(self):
+        """What is left of start..end once the cuts are removed (may be empty)."""
+        segs, a = [], self.start
+        for ca, cb in self.merged_cuts():
+            segs.append((a, min(ca, self.end)))
+            a = max(a, cb)
+        segs.append((a, self.end))
+        half = 0.5 / self.fps
+        return [(a, b) for a, b in segs if b - a > half]
 
     def _x(self, t):
         w = self.get_allocated_width() - 2 * PAD
@@ -92,6 +113,8 @@ class Timeline(Gtk.DrawingArea):
         cr.rectangle(x0, STRIP_Y, xs - x0, STRIP_H)
         cr.rectangle(xe, STRIP_Y, x1 - xe, STRIP_H)
         cr.fill()
+        for a, b in self.merged_cuts():
+            self._draw_cut(cr, self._x(a), self._x(b))
         cr.restore()
 
         cr.set_source_rgb(*ACCENT)
@@ -122,6 +145,22 @@ class Timeline(Gtk.DrawingArea):
         cr.line_to(px, 8)
         cr.close_path()
         cr.fill()
+
+    def _draw_cut(self, cr, xa, xb):
+        cr.save()
+        cr.rectangle(xa, STRIP_Y, max(2, xb - xa), STRIP_H)
+        cr.clip()
+        cr.set_source_rgba(0.3, 0.04, 0.05, 0.85)
+        cr.paint()
+        cr.set_source_rgba(0.95, 0.3, 0.3, 0.55)
+        cr.set_line_width(1.5)
+        x = xa - STRIP_H
+        while x < xb:
+            cr.move_to(x, STRIP_Y + STRIP_H)
+            cr.line_to(x + STRIP_H, STRIP_Y)
+            x += 10
+        cr.stroke()
+        cr.restore()
 
     def _press(self, _w, ev):
         if not self.duration or ev.button != 1:

@@ -176,6 +176,11 @@ class ExportSettings:
     mute: bool = False
     crop: tuple = None    # (x, y, w, h) in display pixels, or None
     note: str = None      # set by build_commands when it had to change the plan
+    segments: list = None  # kept (start, end) pieces to join; None = just start..end
+
+    @property
+    def duration(self):
+        return max(0.01, sum(b - a for a, b in self.segments or [(self.start, self.end)]))
 
 
 def _even(v):
@@ -203,9 +208,32 @@ def _video_filters(info, s):
     return vf
 
 
+def _join_segments(info, segments, video, audio):
+    """Inputs and filter graph that glue the kept segments together as [cv] and/or [ca].
+
+    One seeked input per segment, so the removed parts are never decoded.
+    """
+    inputs, chains, pads = [], [], ""
+    for i, (a, b) in enumerate(segments):
+        ss = max(0.0, a - 0.3 / info.fps)
+        inputs += ["-ss", f"{ss:.4f}", "-t", f"{b - a:.4f}", "-i", info.path]
+        if video:
+            # Stop a fraction before b so no frame of the removed part slips in.
+            chains.append(f"[{i}:v:0]trim=end={b - ss - 0.3 / info.fps:.4f},"
+                          f"setpts='max(0,PTS-{a - ss:.4f}/TB)'[v{i}]")
+            pads += f"[v{i}]"
+        if audio:
+            chains.append(f"[{i}:a:0]aresample=async=1:first_pts=0[a{i}]")
+            pads += f"[a{i}]"
+    chains.append(f"{pads}concat=n={len(segments)}:v={int(video)}:a={int(audio)}"
+                  + ("[cv]" if video else "") + ("[ca]" if audio else ""))
+    return inputs, ";".join(chains)
+
+
 def build_commands(info, s, passlog_dir):
     """Returns the list of ffmpeg argv to run in sequence (two for 2-pass)."""
-    dur = max(0.01, s.end - s.start)
+    dur = s.duration
+    joined = bool(s.segments) and len(s.segments) > 1
     half = 0.5 / info.fps
     ss = max(0.0, s.start - 0.3 / info.fps)
     head = ["ffmpeg", "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
@@ -214,15 +242,23 @@ def build_commands(info, s, passlog_dir):
 
     if s.fmt == "copy":
         on_key = any(abs(k - s.start) < half for k in keyframes(info.path))
-        if on_key and not s.crop:
+        if on_key and not s.crop and not joined:
             cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
                    "-ss", f"{s.start:.4f}", "-i", info.path, "-t", f"{dur:.4f}",
                    "-map", "0:v:0"] + (["-map", "0:a?"] if audio else ["-an"])
             return [cmd + ["-c", "copy", "-avoid_negative_ts", "make_zero", s.out_path]]
         # A stream copy can only start on a keyframe: re-encode near-losslessly instead.
-        s.note = "El inicio no caía en un fotograma clave: se recodificó a calidad casi idéntica para cortar exacto."
+        s.note = ("Al quitar fragmentos hay que unir el resto: se recodificó a calidad casi idéntica."
+                  if joined else "El inicio no caía en un fotograma clave: se recodificó a calidad "
+                  "casi idéntica para cortar exacto.")
         webm = s.out_path.lower().endswith(".webm")
         s.fmt, s.quality = ("webm" if webm else "mkv"), "lossless"
+
+    if joined:
+        with_video = s.fmt != "mp3"
+        with_audio = not with_video or (audio and s.fmt != "gif")
+        inputs, join = _join_segments(info, s.segments, with_video, with_audio)
+        head = ["ffmpeg", "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"] + inputs
 
     if s.fmt == "mp3":
         if s.quality == "size":
@@ -230,27 +266,35 @@ def build_commands(info, s, passlog_dir):
             aq = ["-b:a", f"{kbps}k"]
         else:
             aq = ["-q:a", str(MP3_Q[s.quality])]
-        return [head + ["-vn", "-map", "0:a:0", "-c:a", "libmp3lame"] + aq + [s.out_path]]
+        src = ["-filter_complex", join, "-map", "[ca]"] if joined else ["-vn", "-map", "0:a:0"]
+        return [head + src + ["-c:a", "libmp3lame"] + aq + [s.out_path]]
 
     vf = _video_filters(info, s)
 
     if s.fmt == "gif":
         colors = {"high": 256, "med": 128, "low": 64, "size": 128}[s.quality]
         chain = ",".join(vf) + "," if vf else ""
-        graph = (f"[0:v]{chain}split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+        src = f"{join};[cv]" if joined else "[0:v]"
+        graph = (f"{src}{chain}split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
                  f"[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
         return [head + ["-filter_complex", graph, "-an", "-loop", "0", s.out_path]]
 
     vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")  # yuv420p needs even dimensions
     vf.append("format=yuv420p")
-    base = head + ["-map", "0:v:0", "-vf", ",".join(vf)]
+    if joined:
+        graph = f"{join};[cv]{','.join(vf)}[v]"
+        base = head + ["-filter_complex", graph, "-map", "[v]"]
+        # Pass 1 keeps the audio in the graph: it affects where each segment is joined.
+        base1 = head + ["-filter_complex", graph + (";[ca]anullsink" if audio else ""), "-map", "[v]"]
+    else:
+        base = base1 = head + ["-map", "0:v:0", "-vf", ",".join(vf)]
     if s.fmt == "webm":
         vcodec = ["-c:v", "libvpx-vp9", "-row-mt", "1", "-deadline", "good", "-cpu-used", "3"]
         acodec = ["-c:a", "libopus", "-b:a", f"{AUDIO_KBPS}k"]
     else:
         vcodec = ["-c:v", "libx264", "-preset", "medium"]
         acodec = ["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k"]
-    amap = (["-map", "0:a:0"] + acodec) if audio else ["-an"]
+    amap = (["-map", "[ca]" if joined else "0:a:0"] + acodec) if audio else ["-an"]
     tail = ["-movflags", "+faststart"] if s.out_path.lower().endswith((".mp4", ".mov", ".m4v")) else []
 
     if s.quality != "size":
@@ -262,7 +306,10 @@ def build_commands(info, s, passlog_dir):
     v_kbps = max(50, int(total_kbps - (AUDIO_KBPS if audio else 0)))
     rc = ["-b:v", f"{v_kbps}k"]
     log = ["-passlogfile", os.path.join(passlog_dir, "pass")]
-    pass1 = base + vcodec + rc + log + ["-pass", "1", "-an", "-f", "null", os.devnull]
+    # Same muxer in both passes: "-f null" syncs frames differently, and x264 can hang in
+    # pass 2 when the frame counts don't match.
+    muxer = {"mp4": "mp4", "webm": "webm", "mkv": "matroska"}[s.fmt]
+    pass1 = base1 + vcodec + rc + log + ["-pass", "1", "-an", "-f", muxer, os.devnull]
     pass2 = base + vcodec + rc + log + ["-pass", "2"] + amap + tail + [s.out_path]
     return [pass1, pass2]
 
@@ -333,7 +380,7 @@ class FfmpegJob:
 def export_job(info, settings, on_progress, on_done):
     settings.out_path = os.path.abspath(settings.out_path)
     return FfmpegJob(lambda tmp: build_commands(info, settings, tmp),
-                     settings.end - settings.start, settings.out_path, on_progress, on_done)
+                     settings.duration, settings.out_path, on_progress, on_done)
 
 
 def proxy_job(info, on_progress, on_done):

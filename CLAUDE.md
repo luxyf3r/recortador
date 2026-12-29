@@ -12,7 +12,8 @@ Repo público: https://github.com/luxyf3r/recortador
 - `media.py` — Todo lo de ffprobe/ffmpeg: `probe()` → `VideoInfo`, miniaturas, keyframes,
   proxies, `ExportSettings`, `build_commands()` (arma los comandos ffmpeg) y `FfmpegJob`
   (ejecuta ffmpeg en un hilo y reporta el progreso leyendo `-progress pipe:1`).
-- `timeline.py` — Widget `Timeline` (DrawingArea con Cairo): miniaturas, cabezal y asas de inicio/fin.
+- `timeline.py` — Widget `Timeline` (DrawingArea con Cairo): miniaturas, cabezal y asas de inicio/fin
+  y tramos quitados.
 - `crop.py` — Widget `CropOverlay`: rectángulo de recorte sobre el video, con proporción opcional.
 - `packaging/build_deb.sh` — Genera `dist/recortador_<VERSION>_all.deb` (instala en
   `/usr/share/recortador`, lanzador `/usr/bin/recortador`, `.desktop` e icono SVG).
@@ -30,7 +31,12 @@ Repo público: https://github.com/luxyf3r/recortador
   se desplaza una fracción de fotograma para no caer en el anterior.
 - **Formato "Original"**: copia sin recodificar solo si el inicio cae en un keyframe y no hay recorte;
   si no, recodifica casi sin pérdida (MKV/WebM) y avisa con `ExportSettings.note`.
+- **Quitar fragmentos**: `Timeline.cuts` guarda los tramos quitados y `Timeline.segments()` devuelve
+  lo que queda; todo lo demás (duración, reproducción, exportación) parte de `segments()`. Con más de
+  un segmento, `_join_segments` abre una entrada con `-ss` por segmento y las une con el filtro
+  `concat`; en ese caso el formato "Original" siempre recodifica.
 - **Tamaño objetivo (MB)**: codificación en dos pasadas con el bitrate calculado (margen del 3 %).
+  Las dos pasadas usan el mismo muxer: con `-f null` en la primera, x264 puede colgarse.
 - Las dimensiones se fuerzan a pares (yuv420p lo exige).
 
 ## Desarrollo

@@ -9,14 +9,14 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gtk, Gdk, Gst, GLib, GdkPixbuf, Gio
+from gi.repository import Gtk, Gdk, Gst, GLib, GdkPixbuf, Gio, Pango
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import media
 from crop import CropOverlay
 from timeline import Timeline
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 APP_NAME = "Recortador"
 N_THUMBS = 16
 THUMB_H = 72
@@ -176,12 +176,18 @@ class Window(Gtk.ApplicationWindow):
         self.player.set_property("uri", Gst.filename_to_uri(path))
         self.player.set_state(Gst.State.PAUSED)
 
+    def _play_range(self):
+        """Where playback starts and stops, leaving out removed parts at the edges."""
+        segs = self.timeline.segments() or [(self.timeline.start, self.timeline.end)]
+        return segs[0][0], segs[-1][1]
+
     def play(self):
         if not self.info:
             return
         tl = self.timeline
-        if self.pos >= tl.end - 0.5 / self.info.fps or self.pos < tl.start - 0.001:
-            self._seek(tl.start)
+        first, last = self._play_range()
+        if self.pos >= last - 0.5 / self.info.fps or self.pos < tl.start - 0.001:
+            self._seek(first)
         self.player.set_state(Gst.State.PLAYING)
         self.playing = True
         self._sync_play_icon()
@@ -214,18 +220,25 @@ class Window(Gtk.ApplicationWindow):
             ok, p = self.player.query_position(Gst.Format.TIME)
             if ok:
                 self.pos = p / Gst.SECOND
-                if self.pos >= self.timeline.end:
+                first, last = self._play_range()
+                if self.pos >= last:
                     if self.loop_btn.get_active():
-                        self._seek(self.timeline.start)
+                        self._seek(first)
                     else:
                         self.pause()
-                        self._seek(self.timeline.end)
+                        self._seek(last)
+                else:
+                    half = 0.5 / self.info.fps
+                    for a, b in self.timeline.merged_cuts():
+                        if a <= self.pos < b - half:
+                            self._seek(b)
+                            break
                 self._update_pos_ui()
         return True
 
     def _on_eos(self, *_):
         if self.loop_btn.get_active():
-            self._seek(self.timeline.start)
+            self._seek(self._play_range()[0])
         else:
             self.pause()
 
@@ -250,6 +263,7 @@ class Window(Gtk.ApplicationWindow):
         help_btn = Gtk.Button.new_from_icon_name("help-about-symbolic", Gtk.IconSize.BUTTON)
         help_btn.set_tooltip_text(
             "Atajos:\nEspacio  reproducir / pausar\nI / O  marcar inicio / fin\n"
+            "Supr  quitar el fragmento marcado\nCtrl+Z  recuperar el último quitado\n"
             "Flechas  fotograma anterior / siguiente\nShift + flechas  1 segundo\n"
             "Inicio / Fin  ir al inicio / fin del corte\nC  recortar área\n"
             "Ctrl+O  abrir    Ctrl+E  exportar")
@@ -338,6 +352,10 @@ class Window(Gtk.ApplicationWindow):
         self.sel_label.get_style_context().add_class("big-time")
         bar.pack_end(self.sel_label, False, False, 0)
         bar.pack_end(Gtk.Label(label="Duración del corte:"), False, False, 0)
+        hint = Gtk.Label(label="Arrastra los bordes amarillos para marcar",
+                         ellipsize=Pango.EllipsizeMode.END)
+        hint.get_style_context().add_class("hint")
+        bar.pack_start(hint, True, True, 0)
 
         marks = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_bottom=10)
         left.pack_start(marks, False, False, 0)
@@ -352,13 +370,19 @@ class Window(Gtk.ApplicationWindow):
             b.set_tooltip_text(tip)
             b.connect("clicked", lambda *_, f=cb: f())
             marks.pack_start(b, False, False, 12)
+        self.cut_btn = Gtk.Button(label="Quitar fragmento")
+        self.cut_btn.set_tooltip_text("Borra lo marcado en amarillo y une el resto (Supr).\n"
+                                      "Puedes quitar varios fragmentos.")
+        self.cut_btn.connect("clicked", lambda *_: self.cut_selection())
+        marks.pack_start(self.cut_btn, False, False, 0)
+        self.undo_btn = icon_btn("edit-undo-symbolic", "Recuperar el último fragmento quitado (Ctrl+Z)",
+                                 self.undo_cut)
+        self.undo_btn.set_sensitive(False)
+        marks.pack_start(self.undo_btn, False, False, 0)
         reset = Gtk.Button(label="Video completo")
-        reset.set_tooltip_text("Quitar el corte de duración")
+        reset.set_tooltip_text("Quitar las marcas y recuperar todos los fragmentos quitados")
         reset.connect("clicked", lambda *_: self.reset_range())
         marks.pack_start(reset, False, False, 0)
-        hint = Gtk.Label(label="Arrastra los bordes amarillos para elegir el fragmento")
-        hint.get_style_context().add_class("hint")
-        marks.pack_end(hint, False, False, 0)
 
         root.pack_start(self._build_sidebar(), False, False, 0)
         self._set_loaded(False)
@@ -573,7 +597,7 @@ class Window(Gtk.ApplicationWindow):
 
     def _set_loaded(self, on):
         self.stack.set_visible_child_name("video" if on else "empty")
-        for w in (self.export_btn, self.crop_switch, self.timeline):
+        for w in (self.export_btn, self.crop_switch, self.timeline, self.cut_btn):
             w.set_sensitive(on)
 
     # ================================================================ range
@@ -600,6 +624,30 @@ class Window(Gtk.ApplicationWindow):
     def reset_range(self):
         if self.info:
             self.timeline.start, self.timeline.end = 0.0, self.info.duration
+            self.timeline.cuts = []
+            self.timeline.queue_draw()
+            self._update_range_ui()
+
+    def cut_selection(self):
+        """Removes the marked range and goes back to the whole video, so more can be removed."""
+        if not self.info:
+            return
+        tl = self.timeline
+        cut = (tl.start, tl.end)
+        tl.cuts.append(cut)
+        tl.start, tl.end = 0.0, self.info.duration
+        if not tl.segments():
+            tl.cuts.pop()
+            tl.start, tl.end = cut
+            self._toast("Marca primero el fragmento a quitar con los bordes amarillos: "
+                        "ahora mismo se borraría todo el video.", error=True)
+            return
+        tl.queue_draw()
+        self._update_range_ui()
+
+    def undo_cut(self):
+        if self.info and self.timeline.cuts:
+            self.timeline.cuts.pop()
             self.timeline.queue_draw()
             self._update_range_ui()
 
@@ -627,7 +675,8 @@ class Window(Gtk.ApplicationWindow):
         tl = self.timeline
         self.start_entry.set_text(fmt_time(tl.start))
         self.end_entry.set_text(fmt_time(tl.end))
-        self.sel_label.set_text(fmt_time(tl.end - tl.start))
+        self.sel_label.set_text(fmt_time(sum(b - a for a, b in tl.segments())))
+        self.undo_btn.set_sensitive(bool(tl.cuts))
         self._update_estimate()
 
     def _update_pos_ui(self):
@@ -667,8 +716,8 @@ class Window(Gtk.ApplicationWindow):
         self.aspect_row.set_sensitive(self.crop_switch.get_active())
         hints = {
             "copy": "Mismo formato y calidad que el original. Si el inicio cae justo en un "
-                    "fotograma clave es instantáneo y sin pérdida; si no, recodifica a calidad "
-                    "casi idéntica para que el corte sea exacto.",
+                    "fotograma clave es instantáneo y sin pérdida; si no, o si quitaste "
+                    "fragmentos, recodifica a calidad casi idéntica para que el corte sea exacto.",
             "gif": "Sin audio. Para que pese poco: 480p o menos y 10-15 fps.",
             "mp3": "Extrae solo el audio del fragmento.",
             "webm": "Pesa menos que MP4 con la misma calidad, pero tarda más en exportar.",
@@ -680,19 +729,19 @@ class Window(Gtk.ApplicationWindow):
         if not hasattr(self, "q_combo"):
             return
         if self.q_combo.get_active_id() == "size" and self.info:
-            dur = max(0.01, self.timeline.end - self.timeline.start)
+            dur = max(0.01, sum(b - a for a, b in self.timeline.segments()))
             kbps = self.size_spin.get_value() * 8192 / dur
             self.size_spin.set_tooltip_text(f"Tasa de bits resultante: {kbps:.0f} kbps")
 
     def _settings(self, out_path):
-        tl = self.timeline
+        segs = self.timeline.segments()
         fmt = self.fmt_combo.get_active_id()
         res = dict((r[0], r[2]) for r in media.RESOLUTIONS)[self.res_combo.get_active_id()]
         fps = dict((f[0], f[2]) for f in media.FPS_OPTIONS)[self.fps_combo.get_active_id()]
         if fmt == "copy":
             res = fps = 0
         return media.ExportSettings(
-            start=tl.start, end=tl.end, out_path=out_path, fmt=fmt,
+            start=segs[0][0], end=segs[-1][1], segments=segs, out_path=out_path, fmt=fmt,
             quality=self.q_combo.get_active_id(), target_mb=self.size_spin.get_value(),
             res=res, fps=fps, mute=self.mute_check.get_active(),
             crop=self.crop.crop_or_none())
@@ -702,6 +751,9 @@ class Window(Gtk.ApplicationWindow):
         if not self.info or self.job:
             return
         self.pause()
+        if not self.timeline.segments():
+            self._toast("No queda nada para exportar: todo lo marcado está quitado.", error=True)
+            return
         fmt = self.fmt_combo.get_active_id()
         src = self.info.path
         stem, src_ext = os.path.splitext(os.path.basename(src))
@@ -806,6 +858,10 @@ class Window(Gtk.ApplicationWindow):
             self.mark_start()
         elif key.lower() == "o":
             self.mark_end()
+        elif key in ("Delete", "KP_Delete"):
+            self.cut_selection()
+        elif ctrl and key.lower() == "z":
+            self.undo_cut()
         elif key == "Home":
             self._seek(self.timeline.start)
         elif key == "End":

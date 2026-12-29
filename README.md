@@ -8,6 +8,9 @@ Hecho con GTK 3 + GStreamer (vista previa) y ffmpeg (exportación).
 ## Funciones
 
 - Línea de tiempo con miniaturas, marcas de inicio/fin y avance fotograma a fotograma.
+- **Quitar fragmentos del medio**: marca un tramo, pulsa "Quitar fragmento" (`Supr`) y el resto se
+  une al exportar. Se pueden quitar varios; quedan en rojo en la línea de tiempo y la vista previa
+  los salta.
 - Vista previa fluida incluso en videos pesados: crea una copia ligera en segundo plano
   (en `~/.cache/recortador/proxies`, se limpia sola a los 7 días).
 - Recorte de área con proporciones fijas (16:9, 9:16, 1:1, 4:3, 4:5, 21:9) o libre.
@@ -25,7 +28,7 @@ Hecho con GTK 3 + GStreamer (vista previa) y ffmpeg (exportación).
 2. Instálalo (apt instala también las dependencias, incluido ffmpeg):
 
    ```bash
-   sudo apt install ./recortador_1.0.0_all.deb
+   sudo apt install ./recortador_1.1.0_all.deb
    ```
 
 3. Ábrelo desde el menú de aplicaciones ("Recortador de video") o con `recortador video.mp4`.
@@ -65,6 +68,8 @@ python3 main.py [video]
 | `←` / `→` | Retroceder / avanzar un fotograma |
 | `Shift` + `←` / `→` | Retroceder / avanzar un segundo |
 | `I` / `O` | Marcar inicio / fin del corte |
+| `Supr` | Quitar el fragmento marcado y conservar el resto |
+| `Ctrl+Z` | Recuperar el último fragmento quitado |
 | `Inicio` / `Fin` | Ir al inicio / fin del corte |
 | `C` | Activar / desactivar el recorte de área |
 | `Ctrl+O` | Abrir video |
